@@ -3659,6 +3659,69 @@ jobs:
         });
     });
 
+    describe('GitHub request concurrency', () => {
+        const command = token => ({
+            action: 'get',
+            scopeType: 'pulls',
+            token,
+            params: { owner: 'repoOwner', repo: 'repoName', pull_number: 1 }
+        });
+        let inFlight;
+        let maxInFlight;
+
+        beforeEach(() => {
+            inFlight = 0;
+            maxInFlight = 0;
+            githubMock.pulls.get.callsFake(async () => {
+                inFlight += 1;
+                maxInFlight = Math.max(maxInFlight, inFlight);
+                await new Promise(resolve => {
+                    setImmediate(resolve);
+                });
+                inFlight -= 1;
+
+                return { data: {}, status: 200 };
+            });
+        });
+
+        it('sends at most 10 requests at once for one token by default', async () => {
+            await Promise.all(Array.from({ length: 30 }, () => scm.breaker.runCommand(command('token'))));
+
+            assert.equal(maxInFlight, 10);
+            assert.callCount(githubMock.pulls.get, 30);
+        });
+
+        it('uses githubMaxConcurrency when configured', async () => {
+            const limitedScm = new GithubScm({
+                fusebox: { retry: { minTimeout: 1 } },
+                oauthClientId: 'abcdefg',
+                oauthClientSecret: 'hijklmno',
+                secret: 'somesecret',
+                githubMaxConcurrency: 3
+            });
+
+            await Promise.all(Array.from({ length: 9 }, () => limitedScm.breaker.runCommand(command('token'))));
+
+            assert.equal(maxInFlight, 3);
+        });
+
+        it('limits each token separately', async () => {
+            const commands = Array.from({ length: 20 }, (_, i) => command(i % 2 ? 'tokenA' : 'tokenB'));
+
+            await Promise.all(commands.map(c => scm.breaker.runCommand(c)));
+
+            assert.equal(maxInFlight, 20);
+        });
+
+        it('applies to breakers created with a longer timeout', async () => {
+            const breaker = scm._createBreakerWithTimeout(3);
+
+            await Promise.all(Array.from({ length: 15 }, () => breaker.runCommand(command('token'))));
+
+            assert.equal(maxInFlight, 10);
+        });
+    });
+
     describe('getOpenedPRs', () => {
         const scmUri = 'github.com:111:branchName';
         const config = {
