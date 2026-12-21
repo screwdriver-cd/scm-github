@@ -35,6 +35,8 @@ const MATCH_COMPONENT_HOST_NAME = 1;
 const WEBHOOK_PAGE_SIZE = 30;
 const BRANCH_PAGE_SIZE = 100;
 const PR_FILES_PAGE_SIZE = 100;
+const OPENED_PRS_PAGE_SIZE = 100;
+const MAX_OPENED_PRS_PAGES = 50;
 const MAX_BREAKER_TIMEOUT_MULTIPLIER = 10;
 const POLLING_INTERVAL = 0.2;
 const POLLING_MAX_ATTEMPT = 10;
@@ -1303,19 +1305,40 @@ class GithubScm extends Scm {
                 const { owner, repo } = await this.lookupScmUri(lookupConfig);
 
                 try {
-                    const pullRequests = await this.breaker.runCommand({
-                        action: 'list',
-                        scopeType: 'pulls',
-                        token,
-                        params: {
-                            owner,
-                            repo,
-                            state: 'open',
-                            per_page: 100
-                        }
-                    });
+                    // Fetch every page: a PR missing here is treated as closed by pipeline sync.
+                    // Each page is its own breaker call, so the timeout and retries apply per page.
+                    const pullRequests = [];
 
-                    return pullRequests.data.map(pullRequest => ({
+                    for (let page = 1; page <= MAX_OPENED_PRS_PAGES; page += 1) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const { data } = await this.breaker.runCommand({
+                            action: 'list',
+                            scopeType: 'pulls',
+                            token,
+                            params: {
+                                owner,
+                                repo,
+                                state: 'open',
+                                per_page: OPENED_PRS_PAGE_SIZE,
+                                page
+                            }
+                        });
+
+                        pullRequests.push(...data);
+
+                        if (data.length < OPENED_PRS_PAGE_SIZE) {
+                            break;
+                        }
+
+                        if (page === MAX_OPENED_PRS_PAGES) {
+                            logger.warn(
+                                `getOpenedPRs: ${owner}/${repo} has at least ${pullRequests.length} open pull requests, ` +
+                                    'later pages are not fetched'
+                            );
+                        }
+                    }
+
+                    return pullRequests.map(pullRequest => ({
                         name: `PR-${pullRequest.number}`,
                         ref: `pull/${pullRequest.number}/merge`,
                         username: pullRequest.user.login,
