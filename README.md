@@ -25,6 +25,7 @@ The class has a variety of knobs to tweak when interacting with GitHub.
 | config.oauthClientSecret | String | | OAuth Client Secret provided by GitHub application |
 | config.readOnly | Object | {} | Config with readOnly info: enabled, username, accessToken, cloneType |
 | config.fusebox | Object | {} | [Circuit Breaker configuration][circuitbreaker] |
+| config.githubMaxConcurrency | Number | 10 | Maximum GitHub API requests in flight per token, to stay under GitHub's secondary rate limit |
 | config.secret | String | | Secret to validate the signature of webhook events |
 | config.privateRepo | Boolean | false | Request 'repo' scope, which allows read/write access for public & private repos
 | config.gheCloud | Boolean |  false | Flag set to true if using Github Enterprise Cloud |

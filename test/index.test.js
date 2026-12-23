@@ -3659,6 +3659,69 @@ jobs:
         });
     });
 
+    describe('GitHub request concurrency', () => {
+        const command = token => ({
+            action: 'get',
+            scopeType: 'pulls',
+            token,
+            params: { owner: 'repoOwner', repo: 'repoName', pull_number: 1 }
+        });
+        let inFlight;
+        let maxInFlight;
+
+        beforeEach(() => {
+            inFlight = 0;
+            maxInFlight = 0;
+            githubMock.pulls.get.callsFake(async () => {
+                inFlight += 1;
+                maxInFlight = Math.max(maxInFlight, inFlight);
+                await new Promise(resolve => {
+                    setImmediate(resolve);
+                });
+                inFlight -= 1;
+
+                return { data: {}, status: 200 };
+            });
+        });
+
+        it('sends at most 10 requests at once for one token by default', async () => {
+            await Promise.all(Array.from({ length: 30 }, () => scm.breaker.runCommand(command('token'))));
+
+            assert.equal(maxInFlight, 10);
+            assert.callCount(githubMock.pulls.get, 30);
+        });
+
+        it('uses githubMaxConcurrency when configured', async () => {
+            const limitedScm = new GithubScm({
+                fusebox: { retry: { minTimeout: 1 } },
+                oauthClientId: 'abcdefg',
+                oauthClientSecret: 'hijklmno',
+                secret: 'somesecret',
+                githubMaxConcurrency: 3
+            });
+
+            await Promise.all(Array.from({ length: 9 }, () => limitedScm.breaker.runCommand(command('token'))));
+
+            assert.equal(maxInFlight, 3);
+        });
+
+        it('limits each token separately', async () => {
+            const commands = Array.from({ length: 20 }, (_, i) => command(i % 2 ? 'tokenA' : 'tokenB'));
+
+            await Promise.all(commands.map(c => scm.breaker.runCommand(c)));
+
+            assert.equal(maxInFlight, 20);
+        });
+
+        it('applies to breakers created with a longer timeout', async () => {
+            const breaker = scm._createBreakerWithTimeout(3);
+
+            await Promise.all(Array.from({ length: 15 }, () => breaker.runCommand(command('token'))));
+
+            assert.equal(maxInFlight, 10);
+        });
+    });
+
     describe('getOpenedPRs', () => {
         const scmUri = 'github.com:111:branchName';
         const config = {
@@ -3727,7 +3790,8 @@ jobs:
                     owner: 'repoOwner',
                     repo: 'repoName',
                     state: 'open',
-                    per_page: 100
+                    per_page: 100,
+                    page: 1
                 });
             });
         });
@@ -3793,8 +3857,79 @@ jobs:
                     owner: 'repoOwner',
                     repo: 'repoName',
                     state: 'open',
-                    per_page: 100
+                    per_page: 100,
+                    page: 1
                 });
+            });
+        });
+
+        const makePullRequests = (start, count) =>
+            Array.from({ length: count }, (_, i) => ({
+                number: start + i,
+                title: `Test ${start + i}`,
+                user: {
+                    login: 'collab',
+                    html_url: '/collab'
+                },
+                created_at: '2018-10-09T21:35:31Z',
+                html_url: `/pull/${start + i}`
+            }));
+
+        it('returns opened pull requests from every page', () => {
+            githubMock.pulls.list.onCall(0).resolves({ data: makePullRequests(1, 100) });
+            githubMock.pulls.list.onCall(1).resolves({ data: makePullRequests(101, 100) });
+            githubMock.pulls.list.onCall(2).resolves({ data: makePullRequests(201, 32) });
+
+            return scm._getOpenedPRs(config).then(data => {
+                assert.lengthOf(data, 232);
+                assert.equal(data[100].name, 'PR-101');
+                assert.equal(data[231].name, 'PR-232');
+                assert.callCount(githubMock.pulls.list, 3);
+                [1, 2, 3].forEach((page, i) => {
+                    assert.calledWith(githubMock.pulls.list.getCall(i), {
+                        owner: 'repoOwner',
+                        repo: 'repoName',
+                        state: 'open',
+                        per_page: 100,
+                        page
+                    });
+                });
+                assert.notCalled(winstonMock.warn);
+            });
+        });
+
+        it('stops after an empty page when the count is a multiple of the page size', () => {
+            githubMock.pulls.list.onCall(0).resolves({ data: makePullRequests(1, 100) });
+            githubMock.pulls.list.onCall(1).resolves({ data: [] });
+
+            return scm._getOpenedPRs(config).then(data => {
+                assert.lengthOf(data, 100);
+                assert.callCount(githubMock.pulls.list, 2);
+            });
+        });
+
+        it('stops at the page cap and logs a warning', () => {
+            githubMock.pulls.list.callsFake(({ page }) =>
+                Promise.resolve({ data: makePullRequests((page - 1) * 100 + 1, 100) })
+            );
+
+            return scm._getOpenedPRs(config).then(data => {
+                assert.lengthOf(data, 5000);
+                assert.callCount(githubMock.pulls.list, 50);
+                assert.calledOnce(winstonMock.warn);
+                assert.match(winstonMock.warn.firstCall.args[0], /repoOwner\/repoName has at least 5000/);
+            });
+        });
+
+        it('rejects when a later page fails', () => {
+            const testError = new Error('testError');
+
+            githubMock.pulls.list.onCall(0).resolves({ data: makePullRequests(1, 100) });
+            githubMock.pulls.list.onCall(1).rejects(testError);
+
+            return scm._getOpenedPRs(config).then(assert.fail, err => {
+                assert.strictEqual(err.message, testError.message);
+                assert.callCount(githubMock.pulls.list, 2);
             });
         });
 

@@ -21,6 +21,7 @@ const PR_COMMENTS_KEYWORD_REGEX = /^__(.*)__.*$/;
 const Scm = require('screwdriver-scm-base');
 const logger = require('screwdriver-logger');
 const { cacheBy, getRequestCacheStorage } = require('./requestCache');
+const { withTokenLimit } = require('./tokenLimiter');
 const DEFAULT_AUTHOR = {
     avatar: 'https://cd.screwdriver.cd/assets/unknown_user.png',
     name: 'n/a',
@@ -35,6 +36,8 @@ const MATCH_COMPONENT_HOST_NAME = 1;
 const WEBHOOK_PAGE_SIZE = 30;
 const BRANCH_PAGE_SIZE = 100;
 const PR_FILES_PAGE_SIZE = 100;
+const OPENED_PRS_PAGE_SIZE = 100;
+const MAX_OPENED_PRS_PAGES = 50;
 const MAX_BREAKER_TIMEOUT_MULTIPLIER = 10;
 const POLLING_INTERVAL = 0.2;
 const POLLING_MAX_ATTEMPT = 10;
@@ -393,6 +396,7 @@ class GithubScm extends Scm {
      * @param  {String}  config.oauthClientId        OAuth Client ID provided by GitHub application
      * @param  {String}  config.oauthClientSecret    OAuth Client Secret provided by GitHub application
      * @param  {Object}  [config.fusebox={}]         Circuit Breaker configuration
+     * @param  {Number}  [config.githubMaxConcurrency=10]  Maximum GitHub API requests in flight per token
      * @param  {String}  config.secret               Secret to validate the signature of webhook events
      * @param  {Boolean} [config.gheCloud=false]     Flag set to true if using Github Enterprise Cloud
      * @param  {Boolean} [config.gheCloudSlug]       The Github Enterprise Cloud Slug
@@ -437,6 +441,7 @@ class GithubScm extends Scm {
                     oauthClientId: joi.string().required(),
                     oauthClientSecret: joi.string().required(),
                     fusebox: joi.object().default({}),
+                    githubMaxConcurrency: joi.number().integer().min(1).optional().default(10),
                     secret: joi.string().required(),
                     gheCloud: joi.boolean().optional().default(false),
                     gheCloudSlug: joi.string().optional(),
@@ -491,7 +496,7 @@ class GithubScm extends Scm {
         const baseTimeout = breakerConfig.timeout || 10000;
         const cappedMultiplier = Math.min(timeoutMultiplier, MAX_BREAKER_TIMEOUT_MULTIPLIER);
 
-        return new Breaker(this._githubCommand.bind(this), {
+        const breaker = new Breaker(this._githubCommand.bind(this), {
             shouldRetry: err => err && err.statusCode && !(err.statusCode >= 400 && err.statusCode < 500),
             retry: this.config.fusebox.retry,
             breaker: {
@@ -506,6 +511,15 @@ class GithubScm extends Scm {
                 }
             }
         });
+        const runCommand = breaker.runCommand.bind(breaker);
+        const { githubMaxConcurrency } = this.config;
+
+        // Limit requests in flight per token to stay under GitHub's secondary rate limit.
+        // The slot is taken outside the breaker, so time spent queued does not count toward its timeout.
+        breaker.runCommand = (options, ...rest) =>
+            withTokenLimit(options && options.token, githubMaxConcurrency, () => runCommand(options, ...rest));
+
+        return breaker;
     }
 
     /**
@@ -1303,19 +1317,40 @@ class GithubScm extends Scm {
                 const { owner, repo } = await this.lookupScmUri(lookupConfig);
 
                 try {
-                    const pullRequests = await this.breaker.runCommand({
-                        action: 'list',
-                        scopeType: 'pulls',
-                        token,
-                        params: {
-                            owner,
-                            repo,
-                            state: 'open',
-                            per_page: 100
-                        }
-                    });
+                    // Fetch every page: a PR missing here is treated as closed by pipeline sync.
+                    // Each page is its own breaker call, so the timeout and retries apply per page.
+                    const pullRequests = [];
 
-                    return pullRequests.data.map(pullRequest => ({
+                    for (let page = 1; page <= MAX_OPENED_PRS_PAGES; page += 1) {
+                        // eslint-disable-next-line no-await-in-loop
+                        const { data } = await this.breaker.runCommand({
+                            action: 'list',
+                            scopeType: 'pulls',
+                            token,
+                            params: {
+                                owner,
+                                repo,
+                                state: 'open',
+                                per_page: OPENED_PRS_PAGE_SIZE,
+                                page
+                            }
+                        });
+
+                        pullRequests.push(...data);
+
+                        if (data.length < OPENED_PRS_PAGE_SIZE) {
+                            break;
+                        }
+
+                        if (page === MAX_OPENED_PRS_PAGES) {
+                            logger.warn(
+                                `getOpenedPRs: ${owner}/${repo} has at least ${pullRequests.length} open pull requests, ` +
+                                    'later pages are not fetched'
+                            );
+                        }
+                    }
+
+                    return pullRequests.map(pullRequest => ({
                         name: `PR-${pullRequest.number}`,
                         ref: `pull/${pullRequest.number}/merge`,
                         username: pullRequest.user.login,
